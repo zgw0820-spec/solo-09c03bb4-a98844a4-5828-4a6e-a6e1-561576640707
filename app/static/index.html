@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>老绣花机 1.44 MB 花样盘制盘台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>老绣花机 · 软盘花样制盘台</h1>
+  <p class="sub">标准 1.44 MB FAT12 镜像 · 根目录 8.3 普通文件 · 一次最多换入 6 个花样</p>
+</header>
+
+<main>
+<section class="panel" id="upload-panel">
+  <h2>1. 载入共用样盘</h2>
+  <p class="hint">制版组共用同一份镜像。上传后所有人看到的是同一块盘，按目录项原名替换花样，目录位置与顺序保持不变。</p>
+  <label class="file-drop">
+    <input type="file" id="image-file" accept=".img,.ima,.dsk,application/octet-stream">
+    <span>选择标准 1.44 MB FAT12 镜像（.img）</span>
+  </label>
+  <div class="row">
+    <button id="load-btn" class="primary">载入样盘</button>
+    <span id="load-status" class="status"></span>
+  </div>
+  <div id="compare" class="compare hidden">
+    <h3>换入前 / 换入后对照</h3>
+    <div class="compare-grid">
+      <div><h4>换入前目录</h4><div id="compare-before" class="tiny-table"></div></div>
+      <div><h4>换入后目录</h4><div id="compare-after" class="tiny-table"></div></div>
+    </div>
+  </div>
+</section>
+
+<section class="panel hidden" id="disk-panel">
+  <h2>2. 当前盘目录 <span id="disk-badge" class="badge"></span></h2>
+  <p class="hint">目录项位置固定；选择要替换的花样，同名新文件会覆盖到原目录项。未选中的文件簇链与内容原样保留。</p>
+  <div id="file-list" class="file-list"></div>
+  <div class="row">
+    <button id="download-btn" class="ghost">下载当前镜像</button>
+    <span id="disk-digest" class="mono small"></span>
+  </div>
+</section>
+
+<section class="panel hidden" id="apply-panel">
+  <h2>3. 本批换入 <span id="batch-count" class="badge">0 / 6</span></h2>
+  <p class="hint">先勾选目标花样，再为它选择新文件（可多选，按文件名匹配）。空闲簇和本批腾出的簇都可用；每个新文件必须独占一段连续簇，整批排得下才写入。</p>
+  <div class="dropzones" id="dropzones"></div>
+  <div class="row">
+    <button id="apply-btn" class="primary" disabled>整批换入</button>
+    <button id="reset-btn" class="ghost">清空本批选择</button>
+    <span id="apply-status" class="status"></span>
+  </div>
+  <div id="apply-errors" class="errors hidden"></div>
+</section>
+</main>
+
+<footer>
+  <p>校验项：镜像长度、引导签名、两份 FAT 一致、文件长度与簇链匹配、簇链无交叉/成环/越界。整批失败时不修改当前盘。</p>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

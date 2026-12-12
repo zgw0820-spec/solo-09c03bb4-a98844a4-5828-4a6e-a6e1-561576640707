@@ -1,0 +1,16 @@
+services:
+  workshop:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pattern-workshop:1.0
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
