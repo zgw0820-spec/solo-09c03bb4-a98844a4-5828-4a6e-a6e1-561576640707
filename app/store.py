@@ -217,9 +217,14 @@ class SessionStore:
                 )
 
             new_image = replace_files(current, files)
+            # Every requested target counts as touched, even if the new
+            # bytes happen to produce an identical directory signature
+            # (same size, same clusters, same DOS timestamp): the file was
+            # replaced, and later batches based on this view must be told.
+            touched_names = set(requested)
             new_signatures = _signature_map(parse_image(new_image))
             old_signatures = _signature_map(current)
-            touched_names = {
+            touched_names |= {
                 name for name in set(old_signatures) | set(new_signatures)
                 if old_signatures.get(name) != new_signatures.get(name)
             }

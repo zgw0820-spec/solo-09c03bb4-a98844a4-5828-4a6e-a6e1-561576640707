@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
+import socket
 import threading
+import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
@@ -210,6 +213,195 @@ class ServerCase(unittest.TestCase):
         parsed = fat12.parse_image(image)
         self.assertEqual(parsed.read_entry_data(parsed.entry_by_name("ROSE.PAT")),
                          b"multipart rose")
+
+    # ------------------------------------------------------------------
+    # multipart robustness (boundary=sew bug report)
+
+    def _multipart_body(self, boundary, digest, files, closing=True):
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f'name="base_digest"\r\n\r\n{digest}\r\n'.encode(),
+        ]
+        for name, data in files:
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; "
+                f'name="files"; filename="{name}"\r\n'
+                f"Content-Type: application/octet-stream\r\n\r\n".encode()
+                + data + b"\r\n")
+        if closing:
+            parts.append(f"--{boundary}--\r\n".encode())
+        return b"".join(parts)
+
+    def _apply_multipart(self, session, body, boundary="sew"):
+        return self.request(
+            f"/api/sessions/{session}/apply", body,
+            f"multipart/form-data; boundary={boundary}")
+
+    def _read_back(self, session):
+        _status, image, _headers = self.request(f"/api/sessions/{session}/image")
+        parsed = fat12.parse_image(image)
+        return {entry.name: parsed.read_entry_data(entry)
+                for entry in parsed.entries}
+
+    def test_multipart_boundary_inside_file_content(self):
+        listing = self.upload(bytes(fatimg.build_image(make_files())))[1]
+        session, digest = listing["session_id"], listing["digest"]
+        rose = b"A--sew--B"
+        plum = b"plum ends with newline\n"
+        body = self._multipart_body("sew", digest,
+                                    [("ROSE.PAT", rose), ("PLUM.PAT", plum)])
+        status, payload, _ = self._apply_multipart(session, body)
+        self.assertEqual(status, 200, payload)
+        result = json.loads(payload)
+        self.assertTrue(result["verified"])
+        self.assertEqual(sorted(result["replaced"]), ["PLUM.PAT", "ROSE.PAT"])
+        on_disk = self._read_back(session)
+        self.assertEqual(on_disk["ROSE.PAT"], rose)
+        self.assertEqual(on_disk["PLUM.PAT"], plum)
+
+    def test_multipart_boundary_like_lines_inside_content(self):
+        listing = self.upload(bytes(fatimg.build_image(make_files())))[1]
+        session, digest = listing["session_id"], listing["digest"]
+        content = (b"first\r\n--sewX still data\r\n--sew \t padded junk\r\n"
+                   b"--sewer\r\nlast line keeps crlf\r\n")
+        body = self._multipart_body("sew", digest, [("ROSE.PAT", content)])
+        status, payload, _ = self._apply_multipart(session, body)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._read_back(session)["ROSE.PAT"], content)
+
+    def test_multipart_byte_by_byte_delivery(self):
+        listing = self.upload(bytes(fatimg.build_image(make_files())))[1]
+        session, digest = listing["session_id"], listing["digest"]
+        rose = b"A--sew--B"
+        plum = b"plum\n"
+        body = self._multipart_body("sew", digest,
+                                    [("ROSE.PAT", rose), ("PLUM.PAT", plum)])
+        head = (f"POST /api/sessions/{session}/apply HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Content-Type: multipart/form-data; boundary=sew\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n").encode()
+        with socket.create_connection(("127.0.0.1", self.port)) as sock:
+            sock.sendall(head)
+            for index in range(len(body)):  # one byte at a time
+                sock.sendall(body[index:index + 1])
+            response = b""
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                response += chunk
+        self.assertIn(b" 200 ", response.split(b"\r\n", 1)[0])
+        on_disk = self._read_back(session)
+        self.assertEqual(on_disk["ROSE.PAT"], rose)
+        self.assertEqual(on_disk["PLUM.PAT"], plum)
+
+    def test_truncated_form_400_disk_untouched_and_connection_reusable(self):
+        listing = self.upload(bytes(fatimg.build_image(make_files())))[1]
+        session, digest = listing["session_id"], listing["digest"]
+        truncated = self._multipart_body(
+            "sew", digest, [("ROSE.PAT", b"rose-new")], closing=False)
+        truncated += b"--sew\r\nContent-Disposition: form-data; filen"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        try:
+            conn.request("POST", f"/api/sessions/{session}/apply",
+                         body=truncated,
+                         headers={"Content-Type":
+                                  "multipart/form-data; boundary=sew"})
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            self.assertEqual(response.status, 400, payload)
+            self.assertEqual(payload["code"], "bad_multipart")
+            # Disk was not changed: the digest is still the base digest.
+            self.assertEqual(self._read_back(session)["ROSE.PAT"],
+                             b"A" * (2 * CLUSTER))
+            # The same connection and the same base_digest still work.
+            conn.request(
+                "POST", f"/api/sessions/{session}/apply",
+                body=json.dumps({
+                    "base_digest": digest,
+                    "files": [{"name": "ROSE.PAT",
+                               "content_base64":
+                               base64.b64encode(b"rose-new").decode()}],
+                }),
+                headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            self.assertEqual(response.status, 200, payload)
+            self.assertEqual(self._read_back(session)["ROSE.PAT"], b"rose-new")
+        finally:
+            conn.close()
+
+    def test_oversized_file_400_batch_atomic(self):
+        listing = self.upload(bytes(fatimg.build_image(make_files())))[1]
+        session, digest = listing["session_id"], listing["digest"]
+        body = self._multipart_body(
+            "sew", digest,
+            [("ROSE.PAT", b"rose-must-not-land"),
+             ("PLUM.PAT", b"p" * (1474560 + 1))])
+        status, payload, _ = self._apply_multipart(session, body)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(payload)["code"], "file_too_large")
+        _status, _image, headers = self.request(f"/api/sessions/{session}/image")
+        self.assertEqual(headers["X-Image-SHA256"], digest)
+        on_disk = self._read_back(session)
+        self.assertEqual(on_disk["ROSE.PAT"], b"A" * (2 * CLUSTER))
+        self.assertEqual(on_disk["PLUM.PAT"], b"C" * (2 * CLUSTER - 2))
+
+    def test_oversized_file_connection_stays_reusable(self):
+        # A 30 MiB oversized file is refused; the rest of the body is
+        # drained, so the same HTTP/1.1 connection can retry at once.
+        listing = self.upload(bytes(fatimg.build_image(make_files())))[1]
+        session, digest = listing["session_id"], listing["digest"]
+        body = self._multipart_body(
+            "sew", digest, [("ROSE.PAT", b"x" * (30 * 1024 * 1024))])
+        conn = http.client.HTTPConnection("127.0.0.1", self.port)
+        try:
+            conn.request("POST", f"/api/sessions/{session}/apply", body=body,
+                         headers={"Content-Type":
+                                  "multipart/form-data; boundary=sew"})
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            self.assertEqual(response.status, 400, payload)
+            self.assertEqual(payload["code"], "file_too_large")
+            conn.request(
+                "POST", f"/api/sessions/{session}/apply",
+                body=json.dumps({
+                    "base_digest": digest,
+                    "files": [{"name": "ROSE.PAT",
+                               "content_base64":
+                               base64.b64encode(b"rose-after-drain").decode()}],
+                }),
+                headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            self.assertEqual(response.status, 200, payload)
+            self.assertEqual(self._read_back(session)["ROSE.PAT"],
+                             b"rose-after-drain")
+        finally:
+            conn.close()
+
+    def test_oversized_files_peak_memory_stays_flat(self):
+        listing = self.upload(bytes(fatimg.build_image(make_files())))[1]
+        session, digest = listing["session_id"], listing["digest"]
+        peaks = []
+        for mib in (2, 30):
+            body = self._multipart_body(
+                "sew", digest, [("ROSE.PAT", b"x" * (mib * 1024 * 1024))])
+            tracemalloc.start()
+            tracemalloc.reset_peak()
+            status, payload, _ = self._apply_multipart(session, body)
+            _current, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(payload)["code"], "file_too_large")
+            peaks.append(peak)
+        # 2 MiB -> 30 MiB of oversized content must not grow the peak:
+        # the file is refused at the floppy limit and the rest is drained.
+        self.assertLess(max(peaks), 16 * 1024 * 1024)
+        self.assertLess(peaks[1], peaks[0] + 4 * 1024 * 1024)
+        _status, _image, headers = self.request(f"/api/sessions/{session}/image")
+        self.assertEqual(headers["X-Image-SHA256"], digest)
 
     def test_repeated_bad_uploads_do_not_leak(self):
         bad = b"\x00" * 1474560

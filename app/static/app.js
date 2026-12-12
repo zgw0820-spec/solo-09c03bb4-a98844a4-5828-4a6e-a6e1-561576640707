@@ -220,7 +220,11 @@ async function applyBatch() {
     });
     state.files = result.files;
     state.baseDigest = result.digest;
-    state.selections.clear();
+    // Only drop the selections this batch actually applied; anything the
+    // user picked while the upload was in flight stays selected.
+    for (const [name, item] of entries) {
+      if (state.selections.get(name) === item) state.selections.delete(name);
+    }
     renderDisk(result);
     renderDropzones();
     setStatus(status, `整批换入成功：${result.replaced.join(", ")}`, "ok");

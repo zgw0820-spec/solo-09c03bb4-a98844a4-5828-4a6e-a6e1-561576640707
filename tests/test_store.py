@@ -45,6 +45,26 @@ class StoreTests(unittest.TestCase):
             self.store.apply(self.session, self.base, [("ROSE.PAT", b"rose-v3")])
         self.assertEqual(caught.exception.code, TARGET_CHANGED)
 
+    def test_target_changed_even_with_identical_signature(self):
+        # Same-length content lands on the same clusters and (with the DOS
+        # timestamp pinned) produces a byte-identical directory signature.
+        # The file was still replaced, so a batch based on the old view
+        # must be refused.
+        from unittest import mock
+
+        original = fat12.parse_image(self.image).read_entry_data(
+            fat12.parse_image(self.image).entry_by_name("ROSE.PAT"))
+        with mock.patch("app.fat12._dos_datetime", return_value=(0x21, 0)):
+            _image, result = self.store.apply(
+                self.session, self.base, [("ROSE.PAT", b"q" * len(original))])
+        current = self.store.listing(self.session)
+        rose = [f for f in current["files"] if f["name"] == "ROSE.PAT"][0]
+        self.assertEqual(rose["size"], len(original))
+        self.assertEqual(rose["clusters"], [2, 3])  # same chain as before
+        with self.assertRaises(fat12.ImageError) as caught:
+            self.store.apply(self.session, self.base, [("ROSE.PAT", b"z")])
+        self.assertEqual(caught.exception.code, TARGET_CHANGED)
+
     def test_target_changed_even_if_restored(self):
         _image, first = self.store.apply(
             self.session, self.base, [("ROSE.PAT", b"rose-v2")])
